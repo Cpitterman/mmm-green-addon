@@ -1,0 +1,4 @@
+configuration:
+  platform:
+    name: Platform
+    description: Which Manage My Mikvah this Green connects to. Leave it on managemymikvah.com unless you're testing with the demo.
