@@ -1,5 +1,5 @@
 name: Manage My Mikvah
-version: "0.1.0"
+version: "0.2.0"
 slug: mmm_link
 description: Connects this Green to the Manage My Mikvah platform. Nothing is opened at the mikvah; the Green calls out.
 url: https://managemymikvah.com

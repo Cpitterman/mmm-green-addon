@@ -13,3 +13,12 @@ This repository holds code only: no keys, passwords, customer names or addresses
 ## Install
 
 Settings → Add-ons → Add-on store → ⋮ → Repositories → add this repository's address. Then install **Manage My Mikvah** and start it.
+
+
+## When the internet is down
+
+The platform sends this Green a plan of the next two weeks: at each time, which lights, thermostats and locks to set (Open, Close, Shabbos and Yom Tov, timed triggers). It is signed for this mikvah only and runs out after two weeks. If the platform can't be reached for more than a minute, the add-on follows the plan by itself, and it runs the sensor triggers (too cold, too hot, leak) all the time. When the internet is back, the platform takes the building as it is (nothing flips to catch up) and gets a list of what was done offline.
+
+If the power and the internet were both out, the Green may not know the time; it then holds everything as it is until it reaches the platform again.
+
+The plan holds times and device settings only: no scenes, users, logins or customer details.

@@ -12,14 +12,25 @@ What it does, in plain words:
   thermostat's temperature, each lock locked or unlocked. The platform
   always sends the whole list, so after any outage the Green just
   catches up to the latest.
-- If the internet drops, Home Assistant keeps running the building on
-  its own; this add-on keeps trying to reconnect.
+- Keeps the platform's two-week plan (signed, numbered, with an
+  expiry). If the internet drops for more than a minute, this add-on
+  follows the plan by itself: Open, Close, Shabbos and timed steps
+  happen on time. A light switched by hand stays that way until a step
+  changes it. When the internet is back the platform takes over again,
+  and this add-on reports what it did while offline.
+- Runs the mikvah's sensor triggers (bor or room too cold or hot, a
+  leak, humidity) here, online or not, with the same Shabbos rules.
+- If the power and the internet were both out, the time can't be
+  trusted until the platform is reached again: nothing timed runs
+  until then.
 
 Home Assistant's own key (SUPERVISOR_TOKEN) never leaves this Green.
 This file contains no keys, passwords, customer names or addresses.
 """
 
 import asyncio
+import hashlib
+import hmac
 import json
 import os
 import time
@@ -27,9 +38,11 @@ import time
 import aiohttp
 from aiohttp import web
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DATA = os.environ.get("MMM_DATA", "/data")
 LINK_FILE = os.path.join(DATA, "link.json")
+PLAN_FILE = os.path.join(DATA, "plan.json")
+OFFLINE_AFTER = 60  # seconds without the platform before the plan takes over
 OPTIONS_FILE = os.path.join(DATA, "options.json")
 HA_WS = os.environ.get("MMM_HA_WS", "ws://supervisor/core/websocket")
 HA_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
@@ -67,6 +80,41 @@ def write_json(path, value):
         pass
 
 
+def remove(path):
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def check_plan(text, sig, key, site_id, current):
+    """The plan if it is real, for this mikvah, newer than ours and not
+    expired; otherwise None."""
+    secret = hashlib.sha256(key.encode()).hexdigest().encode()
+    good = hmac.new(secret, text.encode(), hashlib.sha256).hexdigest()
+    if not isinstance(sig, str) or not hmac.compare_digest(good, sig):
+        return None
+    try:
+        plan = json.loads(text)
+    except Exception:
+        return None
+    if plan.get("v") != 1 or plan.get("siteId") != site_id:
+        return None
+    if current and plan.get("issuedAt", 0) < current.get("issuedAt", 0):
+        return None
+    if plan.get("expiresAt", 0) < time.time() * 1000:
+        return None
+    return plan
+
+
+def number(v):
+    try:
+        f = float(v)
+        return f if f == f else None
+    except (TypeError, ValueError):
+        return None
+
+
 class Status:
     """What the add-on's own page shows."""
 
@@ -76,6 +124,7 @@ class Status:
         self.detail = ""
         self.entities = 0
         self.ha_version = ""
+        self.plan = ""  # plain words about the plan, for the page
 
 
 STATUS = Status()
@@ -234,6 +283,27 @@ class Link:
         self.ws = None
         self.queue = {}
         self.last_sent = {}
+        self.started = time.time()
+        # The time is trusted once the platform was reached since this
+        # add-on started (after a power cut with no internet it may be
+        # wrong).
+        self.clock_ok = False
+        self.offline_since = None  # when the platform was last lost
+        self.done_until = 0  # ms: plan steps up to here are done
+        self.offline_log = []  # what the plan did while offline
+        self.rule_msgs = []  # sensor triggers run while offline
+        self.rule_state = {}  # triggerId -> {"since": s, "fired": bool}
+        self.plan = None
+        saved = read_json(PLAN_FILE, None)
+        link = self.saved()
+        if saved and link:
+            self.plan = check_plan(saved.get("text", ""), saved.get("sig"), link["key"], link["siteId"], None)
+        ha.listeners.append(self.on_state)
+
+    def attach(self, ha):
+        """Home Assistant restarted: keep the plan, the offline log and
+        whether the time is trusted; just use the new connection."""
+        self.ha = ha
         ha.listeners.append(self.on_state)
 
     def saved(self):
@@ -280,6 +350,129 @@ class Link:
             return
         eid = state["entity_id"]
         self.queue[eid] = entity_of(state)
+        if self.plan and any(r.get("entityId") == eid for r in self.plan.get("rules", [])):
+            asyncio.get_running_loop().create_task(self.check_rules())
+
+    # ---------- the plan ----------
+
+    def online(self):
+        return self.ws is not None and not self.ws.closed
+
+    def mode_now(self, now_ms):
+        plan = self.plan or {}
+        mode = plan.get("mode", "")
+        for step in plan.get("steps", []):
+            if step.get("at", 0) <= now_ms:
+                mode = step.get("mode", mode)
+        return mode
+
+    def take_plan(self, text, sig):
+        link = self.saved()
+        if not link:
+            return
+        plan = check_plan(text, sig, link["key"], link["siteId"], self.plan)
+        if not plan:
+            log("Refused a plan (not signed for this mikvah, old, or expired)")
+            return
+        self.plan = plan
+        write_json(PLAN_FILE, {"text": text, "sig": sig})
+        STATUS.plan = f"Plan ready: {len(plan.get('steps', []))} steps for the next 2 weeks."
+
+    def wipe_plan(self):
+        self.plan = None
+        remove(PLAN_FILE)
+        STATUS.plan = ""
+
+    async def plan_loop(self):
+        """While the platform can't be reached for over a minute, follow
+        the plan by itself."""
+        while True:
+            await asyncio.sleep(5)
+            try:
+                await self.check_rules()
+                if self.online() or not self.plan or self.offline_since is None:
+                    continue
+                if time.time() - self.offline_since < OFFLINE_AFTER:
+                    continue
+                now_ms = time.time() * 1000
+                if not self.clock_ok:
+                    STATUS.plan = "Offline, and the time can't be trusted yet: holding everything as it is."
+                    continue
+                if now_ms > self.plan.get("expiresAt", 0):
+                    STATUS.plan = "Offline for over 2 weeks: the plan ran out; holding everything as it is."
+                    continue
+                STATUS.plan = "Offline: following the plan by itself."
+                for step in self.plan.get("steps", []):
+                    at = step.get("at", 0)
+                    if at <= self.done_until or at > now_ms:
+                        continue
+                    failed = 0
+                    for item in step.get("items") or []:
+                        if await self.ha.apply(item):
+                            failed += 1
+                    self.done_until = at
+                    text = step.get("label") or "Schedule step"
+                    if failed:
+                        text += f" ({failed} device(s) didn't respond)"
+                    self.offline_log.append({"at": at, "text": text})
+                    log(f"Offline: ran '{step.get('label')}'")
+            except Exception as e:
+                log(f"Plan: {e}")
+
+    def reading(self, rule):
+        st = self.ha.states.get(rule.get("entityId", ""))
+        if not st or st.get("state") in ("unavailable", "unknown", None):
+            return None
+        if rule.get("entityId", "").startswith("climate."):
+            return number((st.get("attributes") or {}).get("current_temperature"))
+        if rule.get("kind") == "leak":
+            return 1.0 if str(st.get("state")).lower() in ("on", "wet", "detected", "true") else 0.0
+        return number(st.get("state"))
+
+    async def check_rules(self):
+        if not self.plan:
+            return
+        now = time.time()
+        now_ms = now * 1000
+        mode = self.mode_now(now_ms)
+        for rule in self.plan.get("rules", []):
+            tid = rule.get("triggerId")
+            v = self.reading(rule)
+            th = number(rule.get("threshold")) or 0
+            kind = rule.get("kind")
+            met = v is not None and (
+                (kind in ("below", "humidityBelow") and v < th)
+                or (kind in ("above", "humidityAbove") and v > th)
+                or (kind == "leak" and v >= 1))
+            st = self.rule_state.setdefault(tid, {"since": None, "fired": False})
+            if not met:
+                st["since"], st["fired"] = None, False
+                continue
+            if st["since"] is None:
+                st["since"] = now
+            if st["fired"] or now - st["since"] < (rule.get("minutes") or 0) * 60:
+                continue
+            st["fired"] = True
+            if mode in (rule.get("pausedModes") or []):
+                continue
+            locked = mode in (rule.get("lockedModes") or [])
+            items = rule.get("lockedItems" if locked else "items") or []
+            alert = bool(rule.get("lockedAlert" if locked else "alert"))
+            if not items and not alert:
+                continue
+            msg = {"type": "rule", "triggerId": tid, "at": int(now_ms), "items": items,
+                   "alert": alert, "offline": not self.online()}
+            if self.online():
+                try:
+                    await self.ws.send_json(msg)
+                except Exception:
+                    msg["offline"] = True
+                    self.rule_msgs.append(msg)
+            else:
+                self.rule_msgs.append(msg)
+            for item in items:
+                await self.ha.apply(item)
+            log(f"Trigger '{rule.get('name')}' ran on the Green")
 
     async def flush_loop(self):
         """Send changes: lights, locks and thermostats right away,
@@ -312,9 +505,19 @@ class Link:
             log("Connected to the platform")
             await ws.send_json({"type": "hello", "addonVersion": VERSION, "haVersion": self.ha.version,
                                 "config": self.ha.config})
+            self.clock_ok = True
             ents = self.ha.useful_entities()
             STATUS.entities = len(ents)
             await ws.send_json({"type": "entities", "entities": ents})
+            # Back online: the platform runs the building again. Tell it
+            # what was done here while it couldn't be reached.
+            self.offline_since = None
+            for msg in self.rule_msgs:
+                await ws.send_json(msg)
+            self.rule_msgs = []
+            if self.offline_log:
+                await ws.send_json({"type": "offline_log", "entries": self.offline_log[-300:]})
+                self.offline_log = []
             last_full = time.time()
 
             async def pinger():
@@ -332,6 +535,12 @@ class Link:
                     if m.type != aiohttp.WSMsgType.TEXT:
                         continue
                     data = json.loads(m.data)
+                    if data.get("type") == "plan":
+                        self.take_plan(str(data.get("plan") or ""), data.get("sig"))
+                        continue
+                    if data.get("type") == "wipe":
+                        self.wipe_plan()
+                        continue
                     if data.get("type") == "desired":
                         failed = []
                         for item in data.get("items") or []:
@@ -344,6 +553,9 @@ class Link:
             finally:
                 ping.cancel()
                 self.ws = None
+                # Steps up to now were done by the platform.
+                self.offline_since = time.time()
+                self.done_until = max(self.done_until, time.time() * 1000)
         return ws.close_code
 
     async def run(self):
@@ -358,20 +570,22 @@ class Link:
                 if code in (4001,):
                     # Cut off by the installer: forget the key, pair again.
                     log("This Green was cut off from the platform")
-                    os.remove(LINK_FILE)
+                    remove(LINK_FILE)
+                    self.wipe_plan()
                     continue
                 backoff = 5
             except aiohttp.WSServerHandshakeError as e:
                 if e.status == 401:
                     log("The platform doesn't know this Green's key any more; pairing again")
-                    try:
-                        os.remove(LINK_FILE)
-                    except FileNotFoundError:
-                        pass
+                    remove(LINK_FILE)
+                    self.wipe_plan()
                     continue
                 log(f"Platform: {e.status}")
             except Exception as e:
                 log(f"Platform connection: {e}")
+            if self.offline_since is None:
+                self.offline_since = time.time()
+                self.done_until = max(self.done_until, time.time() * 1000)
             STATUS.mode, STATUS.detail = "offline", "Can't reach the platform. The building keeps running; trying again."
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 60)
@@ -394,6 +608,8 @@ async def page(request):
     colors = {"connected": "#16a34a", "offline": "#d97706", "pairing": "#0068d9"}
     code = f'<div class=code>{STATUS.code}</div>' if STATUS.code else ""
     extra = f"{STATUS.entities} devices and sensors shared with the platform." if STATUS.mode == "connected" else ""
+    if STATUS.plan:
+        extra = (extra + " " + STATUS.plan).strip()
     html = PAGE.format(title=titles.get(STATUS.mode, STATUS.mode), code=code, detail=STATUS.detail, extra=extra,
                        version=VERSION, ha=STATUS.ha_version or "?", color=colors.get(STATUS.mode, "#8a99ad"))
     return web.Response(text=html, content_type="text/html")
@@ -406,13 +622,18 @@ async def main():
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("MMM_PORT", "8099"))).start()
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=20)) as session:
+        link = None
         while True:
             try:
                 ha = HomeAssistant(session)
                 await ha.connect()
                 log(f"Connected to Home Assistant {ha.version}")
-                link = Link(session, ha)
-                tasks = [asyncio.create_task(link.run()), asyncio.create_task(link.flush_loop()), ha.reader]
+                if link is None:
+                    link = Link(session, ha)
+                else:
+                    link.attach(ha)
+                tasks = [asyncio.create_task(link.run()), asyncio.create_task(link.flush_loop()),
+                         asyncio.create_task(link.plan_loop()), ha.reader]
                 done, rest = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for t in rest:
                     t.cancel()
