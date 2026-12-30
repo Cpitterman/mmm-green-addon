@@ -38,14 +38,29 @@ import time
 import aiohttp
 from aiohttp import web
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 DATA = os.environ.get("MMM_DATA", "/data")
 LINK_FILE = os.path.join(DATA, "link.json")
 PLAN_FILE = os.path.join(DATA, "plan.json")
 OFFLINE_AFTER = 60  # seconds without the platform before the plan takes over
 OPTIONS_FILE = os.path.join(DATA, "options.json")
 HA_WS = os.environ.get("MMM_HA_WS", "ws://supervisor/core/websocket")
-HA_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
+def supervisor_token():
+    """The key Home Assistant gives this add-on. It's in the environment
+    normally; under s6 (the Home Assistant base image) it may only be in
+    s6's saved copy of the container's environment."""
+    for name in ("SUPERVISOR_TOKEN", "HASSIO_TOKEN"):
+        v = os.environ.get(name, "").strip()
+        if v:
+            return v
+        try:
+            with open(f"/run/s6/container_environment/{name}") as f:
+                v = f.read().strip()
+            if v:
+                return v
+        except OSError:
+            pass
+    return ""
 
 USEFUL_DOMAINS = {
     "light", "switch", "fan", "input_boolean", "lock", "climate",
@@ -179,13 +194,21 @@ class HomeAssistant:
         self.config = {}
 
     async def connect(self):
+        token = supervisor_token()
+        if not token:
+            raise RuntimeError("No Home Assistant key was given to this add-on (check that it has Home Assistant access)")
         self.ws = await self.session.ws_connect(HA_WS, heartbeat=30)
-        msg = await self.ws.receive_json()  # auth_required
-        self.version = msg.get("ha_version", "")
-        await self.ws.send_json({"type": "auth", "access_token": HA_TOKEN})
-        msg = await self.ws.receive_json()
+        try:
+            msg = await self.ws.receive_json()  # auth_required
+            self.version = msg.get("ha_version", "")
+            await self.ws.send_json({"type": "auth", "access_token": token})
+            msg = await self.ws.receive_json()
+        except Exception:
+            await self.ws.close()
+            raise
         if msg.get("type") != "auth_ok":
-            raise RuntimeError("Home Assistant refused the add-on's sign-in")
+            await self.ws.close()
+            raise RuntimeError(f"Home Assistant refused the add-on's sign-in ({msg.get('type')}: {str(msg.get('message', ''))[:80]})")
         self.reader = asyncio.create_task(self._reader())
         cfg = await self.call({"type": "get_config"}) or {}
         self.config = {
